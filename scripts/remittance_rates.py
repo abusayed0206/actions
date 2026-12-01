@@ -12,9 +12,12 @@ import requests
 COMPARISONS_URL = "https://api.wise.com/2026Q4/comparisons"
 TAPTAP_API = "https://api.taptapsend.com/api"
 IDEALREMIT_URL = "https://idealremit.com/de/en/compare/money-transfer-bangladesh"
-MOBILE_PROVIDERS = {"LEMFI", "SENDWAVE", "PAYSEND", "PROFEE"}
+IDEALREMIT_PROVIDERS = {"LEMFI", "SENDWAVE", "PAYSEND", "PROFEE", "MONEYGRAM", "XE", "RIA"}
 # These providers publish guidance on the Bangladesh government incentive.
-INCENTIVE_PROVIDERS = {"Taptap Send", "LemFi", "Profee", "Wise", "Remitly", "Western Union"}
+INCENTIVE_PROVIDERS = {
+    "Taptap Send", "LemFi", "Profee", "Wise", "Remitly", "Western Union",
+    "MoneyGram", "XE", "Ria Money Transfer",
+}
 INCENTIVE = Decimal("1.025")
 
 
@@ -63,7 +66,7 @@ def idealremit_quotes(now):
     collected = datetime.fromisoformat(snapshot["capturedAt"])
     if snapshot["stale"] is not False or not now - timedelta(hours=24) <= collected <= now:
         return []
-    return [quote for row in snapshot["rows"] if row["provider"] in MOBILE_PROVIDERS
+    return [quote for row in snapshot["rows"] if row["provider"] in IDEALREMIT_PROVIDERS
             if (quote := checked_quote(row["name"], row["amountReceive"],
                                        row["fee"], row["rate"], 500))]
 
@@ -148,7 +151,7 @@ def report(amounts):
 
     # Keep both budget winners in the message, then fill the remaining slots by rank.
     names = list(dict.fromkeys(row[1] for quotes in ranked.values() for row in quotes[:1]))
-    names = list(dict.fromkeys(names + [row[1] for quotes in ranked.values() for row in quotes]))[:3]
+    names = list(dict.fromkeys(names + [row[1] for quotes in ranked.values() for row in quotes]))[:5]
     lines = ["🇩🇪 → 🇧🇩 · BDT per € spent",
              "Fees included · without / with 2.5% if eligible"]
     for amount, quotes in ranked.items():
