@@ -1,11 +1,10 @@
 import argparse
 import json
-import math
 import os
 import re
 import sys
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 import requests
 
@@ -14,6 +13,9 @@ COMPARISONS_URL = "https://api.wise.com/2026Q4/comparisons"
 TAPTAP_API = "https://api.taptapsend.com/api"
 IDEALREMIT_URL = "https://idealremit.com/de/en/compare/money-transfer-bangladesh"
 MOBILE_PROVIDERS = {"LEMFI", "SENDWAVE", "PAYSEND", "PROFEE"}
+# These providers publish guidance on the Bangladesh government incentive.
+INCENTIVE_PROVIDERS = {"Taptap Send", "LemFi", "Profee", "Wise", "Remitly", "Western Union"}
+INCENTIVE = Decimal("1.025")
 
 
 def fetch_json(url, **kwargs):
@@ -22,7 +24,7 @@ def fetch_json(url, **kwargs):
     return response.json()
 
 
-def taptap_quote(amount):
+def taptap_pricing():
     headers = {
         "Appian-Version": "web/2022-05-03.0",
         "X-Device-Id": "web",
@@ -43,10 +45,8 @@ def taptap_quote(amount):
     if not bank:
         return None
     fee, rate = Decimal(bank["fee"]), Decimal(bangladesh["fxRate"])
-    if not fee.is_finite() or not rate.is_finite() or not (0 <= fee < amount and rate > 0):
-        return None
-    received = round((amount - fee) * rate, bangladesh["currencyScale"])
-    return (received, datetime.now(timezone.utc), "Taptap Send", fee, rate)
+    if fee.is_finite() and rate.is_finite() and fee >= 0 and rate > 0:
+        return fee, rate, bangladesh["currencyScale"]
 
 
 def idealremit_quotes(now):
@@ -63,89 +63,123 @@ def idealremit_quotes(now):
     collected = datetime.fromisoformat(snapshot["capturedAt"])
     if snapshot["stale"] is not False or not now - timedelta(hours=24) <= collected <= now:
         return []
-    quotes = [(row["amountReceive"], row["name"], row["fee"]) for row in snapshot["rows"]
-              if row["provider"] in MOBILE_PROVIDERS]
-    return sorted(((received, name, fee, collected) for received, name, fee in quotes),
-                  reverse=True)
+    return [quote for row in snapshot["rows"] if row["provider"] in MOBILE_PROVIDERS
+            if (quote := checked_quote(row["name"], row["amountReceive"],
+                                       row["fee"], row["rate"], 500))]
 
 
-def rank_quotes(providers, now):
+def checked_quote(name, received, fee, rate, amount):
+    try:
+        received, fee, rate = (Decimal(str(value)) for value in (received, fee, rate))
+    except InvalidOperation:
+        return None
+    if not all(value.is_finite() for value in (received, fee, rate)):
+        return None
+    # Allow for differences in rounding. Require the total budget to include
+    # the fee and the source payout to match the rate before the incentive.
+    if 0 <= fee < amount and received > 0 and rate > 0:
+        if abs(received - (amount - fee) * rate) <= 1:
+            return received, name, fee
+
+
+def rank_quotes(providers, now, amount):
     ranked = []
     for provider in providers:
         quotes = []
         for quote in provider["quotes"]:
             if (quote.get("sourceCountry"), quote.get("targetCountry")) != ("DE", "BD"):
                 continue
-            collected = datetime.fromisoformat(quote["dateCollected"])
-            if not now - timedelta(hours=24) <= collected <= now:
+            try:
+                collected = datetime.fromisoformat(quote.get("dateCollected", ""))
+            except (TypeError, ValueError):
                 continue
-            received, fee, rate = (quote.get(key) for key in ("receivedAmount", "fee", "rate"))
-            if any(not isinstance(value, (int, float)) or not math.isfinite(value)
-                   for value in (received, fee, rate)):
+            if collected.tzinfo is None or not now - timedelta(hours=24) <= collected <= now:
                 continue
-            if received > 0 and fee >= 0 and rate > 0:
-                quotes.append((received, collected, provider["name"], fee, rate))
+            parsed = checked_quote(provider["name"], quote.get("receivedAmount"),
+                                   quote.get("fee"), quote.get("rate"), amount)
+            if parsed:
+                quotes.append(parsed)
         if quotes:
             ranked.append(max(quotes))
     return sorted(ranked, reverse=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Compare Germany to Bangladesh remittances.")
-    parser.add_argument("--amount", type=int, default=200, help="Total budget in EUR")
-    parser.add_argument("--dry-run", action="store_true", help="Print without sending to Telegram")
-    args = parser.parse_args()
-    if args.amount <= 0:
-        parser.error("--amount must be positive")
-
+def wise_quotes(amount):
     params = {
         "sourceCurrency": "EUR",
         "targetCurrency": "BDT",
-        "sendAmount": args.amount,
+        "sendAmount": amount,
         "sourceCountry": "DE",
         "targetCountry": "BD",
         "includeWise": "true",
     }
+    data = fetch_json(COMPARISONS_URL, params=params)
+    if data["amount"] != amount or data["amountType"] != "SEND":
+        raise ValueError("Unexpected comparison budget.")
+    return rank_quotes(data["providers"], datetime.now(timezone.utc), amount)
+
+
+def collect(label, query, unavailable):
     try:
-        data = fetch_json(COMPARISONS_URL, params=params)
-        if data["amount"] != args.amount or data["amountType"] != "SEND":
-            raise ValueError("Unexpected comparison budget.")
-        quotes = rank_quotes(data["providers"], datetime.now(timezone.utc))
-    except (requests.RequestException, KeyError, ValueError):
-        quotes = []
-        print("Wise comparison quote fetch failed.", file=sys.stderr)
-    try:
-        taptap = taptap_quote(args.amount)
-    except (requests.RequestException, KeyError, ValueError, ArithmeticError):
-        taptap = None
-        print("Taptap Send quote fetch failed.", file=sys.stderr)
-    if taptap:
-        quotes = sorted([*quotes, taptap], reverse=True)
-    now = datetime.now(timezone.utc)
-    lines = [f"🇩🇪 → 🇧🇩  €{args.amount:,} total budget",
-             f"Checked {now:%d %b %H:%M} UTC", ""]
-    for index, (received, collected, name, fee, rate) in enumerate(quotes, 1):
-        source = "Taptap Send bank deposit, before incentives" if name == "Taptap Send" else "Wise comparison"
-        lines.append(f"{index}. {name} · ৳{received:,.2f}")
-        lines.append(f"    €{fee:.2f} fee · {rate:.4f} BDT/EUR · {source} · {collected:%d %b %H:%M} UTC")
-    if not quotes:
-        lines.append("No Germany-to-Bangladesh quotes collected in the last 24 hours.")
-    if not taptap:
-        lines.append("Taptap Send bank-deposit quote unavailable.")
-    lines.extend(["", "€500 bank transfer · IdealRemit"])
-    try:
-        mobile_quotes = idealremit_quotes(datetime.now(timezone.utc))
-    except (requests.RequestException, KeyError, ValueError):
-        mobile_quotes = []
-        print("IdealRemit quote fetch failed.", file=sys.stderr)
-    if mobile_quotes:
-        lines.append(f"Collected {mobile_quotes[0][3]:%d %b %H:%M} UTC")
-    for received, name, fee, _ in mobile_quotes:
-        lines.append(f"{name} · ৳{received:,.0f} · €{fee:.2f} fee")
-    if not mobile_quotes:
-        lines.append("No fresh LemFi, Sendwave, Paysend, or Profee quotes available.")
-    lines.extend(["", "Indicative quotes. Check the provider for your payment method and payout."])
-    message = "\n".join(lines)
+        result = query()
+        if result:
+            return result
+        print(f"{label}: no usable quote", file=sys.stderr)
+    except (requests.RequestException, LookupError, TypeError, ValueError, ArithmeticError) as error:
+        print(f"{label}: {type(error).__name__}", file=sys.stderr)
+    unavailable.append(label)
+    return []
+
+
+def report(amounts):
+    unavailable = []
+    pricing = collect("Taptap pricing", taptap_pricing, unavailable)
+    ranked = {}
+    for amount in amounts:
+        quotes = collect(f"Wise comparison €{amount:,}", lambda: wise_quotes(amount), unavailable)
+        if amount == 500:
+            quotes += collect("IdealRemit €500", lambda: idealremit_quotes(datetime.now(timezone.utc)),
+                              unavailable)
+        if pricing:
+            fee, rate, scale = pricing
+            if fee < amount:
+                quotes.append((round((amount - fee) * rate, scale), "Taptap Send", fee))
+        ranked[amount] = sorted(quotes, reverse=True)
+
+    # Keep both budget winners in the message, then fill the remaining slots by rank.
+    names = list(dict.fromkeys(row[1] for quotes in ranked.values() for row in quotes[:1]))
+    names = list(dict.fromkeys(names + [row[1] for quotes in ranked.values() for row in quotes]))[:3]
+    lines = ["🇩🇪 → 🇧🇩 · BDT per € spent",
+             "Fees included · without / with 2.5% if eligible"]
+    for amount, quotes in ranked.items():
+        lines.extend(["", f"€{amount:,} total"])
+        for received, name, fee in quotes:
+            if name in names:
+                effective = received / amount
+                bonus_rate = (f"{effective * INCENTIVE:.2f}" if name in INCENTIVE_PROVIDERS
+                              else "unverified")
+                lines.append(f"{name} · {effective:.2f} / {bonus_rate}")
+        if quotes:
+            received, name, fee = quotes[0]
+            calculation = f"Best available: {name} · €{amount:,} − €{fee:.2f} fee → ৳{received:,.2f}"
+            if name in INCENTIVE_PROVIDERS:
+                calculation += f" / ৳{received * INCENTIVE:,.2f}"
+            lines.append(calculation)
+        else:
+            lines.append("No usable quotes.")
+    if unavailable:
+        lines.extend(["", "Unavailable: " + ", ".join(unavailable)])
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Compare Germany to Bangladesh remittances.")
+    parser.add_argument("--amount", type=int, help="Compare one EUR budget instead of €500 and €1,000")
+    parser.add_argument("--dry-run", action="store_true", help="Print without sending to Telegram")
+    args = parser.parse_args()
+    if args.amount is not None and args.amount <= 0:
+        parser.error("--amount must be positive")
+    message = report([args.amount] if args.amount else [500, 1000])
     if args.dry_run:
         print(message)
         return
