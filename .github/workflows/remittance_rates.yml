@@ -2,8 +2,7 @@ name: Germany to Bangladesh Remittance Rates
 
 on:
   schedule:
-    - cron: "17 7,12,17,22 * * *"
-      timezone: Europe/Berlin
+    - cron: "17 */4 * * *"
   workflow_dispatch:
 
 permissions:
