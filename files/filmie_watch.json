@@ -1,0 +1,18 @@
+{
+  "dns": [],
+  "dnssec": "Unsigned",
+  "expiresOn": "Thu, 25 Nov 2027 01:09:21 GMT",
+  "http": null,
+  "lastUpdated": "Thu, 26 Nov 2026 11:13:14 GMT",
+  "nameservers": [
+    "ns1.vercel-dns.com",
+    "ns2.vercel-dns.com"
+  ],
+  "registeredOn": "Tue, 25 Nov 2025 01:09:21 GMT",
+  "registrar": "Name.com, Inc.",
+  "statuses": [
+    "Auto renew period",
+    "Client hold",
+    "Client transfer prohibited"
+  ]
+}
